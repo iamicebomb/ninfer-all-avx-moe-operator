@@ -1,0 +1,500 @@
+diff --git a/src/core/device_launch.cpp b/src/core/device_launch.cpp
+index b15c15f50..a81509d3d 100644
+--- a/src/core/device_launch.cpp
++++ b/src/core/device_launch.cpp
+@@ -27,7 +27,13 @@ void raise_dynamic_shared_memory(const void* kernel, int bytes) {
+     const std::scoped_lock lock(mutex);
+     int& limit = raised[{device, kernel}];
+     if (limit >= bytes) { return; }
+-    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
++    cudaError_t attr_err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
++    if (attr_err == cudaErrorInvalidValue) {
++        cudaGetLastError();
++        std::fprintf(stderr, "WARN: sm_61 rejected MaxDynamicSharedMemorySize=%d, continuing with 48KB\n", bytes);
++    } else {
++        CUDA_CHECK(attr_err);
++    }
+     limit = bytes;
+ }
+ 
+diff --git a/src/ops/basic_sources.cmake b/src/ops/basic_sources.cmake
+index 7ed32f18b..635fab9e6 100644
+--- a/src/ops/basic_sources.cmake
++++ b/src/ops/basic_sources.cmake
+@@ -106,6 +106,7 @@ if(NOT MSVC)
+ endif()
+ set_source_files_properties(
+   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu.cpp"
++  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu_avx.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu_avx2.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu_avx_vnni.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu_avx512_vnni.cpp"
+@@ -118,6 +119,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+   target_sources(ninfer_ops PRIVATE
+     "${cpu_expert_dir}/moe_expert_cpu_avx2.cpp"
+     "${cpu_expert_dir}/moe_expert_cpu_avx512.cpp"
++    "${cpu_expert_dir}/gguf_expert_cpu_avx.cpp"
+     "${cpu_expert_dir}/gguf_expert_cpu_avx2.cpp"
+     "${cpu_expert_dir}/gguf_expert_cpu_avx512_vnni.cpp")
+   # The GGUF rows' AVX-VNNI unit only where the compiler has the intrinsic (GCC 11, Clang 12).
+@@ -151,7 +153,8 @@ int main() {
+     PROPERTIES COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+   set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu.cpp"
+     PROPERTIES COMPILE_DEFINITIONS "${gguf_cpu_definitions}")
+-  set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu_avx2.cpp"
++  set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu_avx.cpp"
++    "${cpu_expert_dir}/gguf_expert_cpu_avx2.cpp"
+     PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx2_flags}" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+   set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu_avx512_vnni.cpp"
+     PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx512_vnni_flags}" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+@@ -168,3 +171,5 @@ int main() {
+       COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+   endif()
+ endif()
++
++set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu_avx.cpp" PROPERTIES COMPILE_OPTIONS "-mavx;-mf16c;-msse4.2;-ffp-contract=off" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+diff --git a/src/ops/linear/gguf/ggml_bridge.cu b/src/ops/linear/gguf/ggml_bridge.cu
+index 41f6e150b..0fc22eee7 100644
+--- a/src/ops/linear/gguf/ggml_bridge.cu
++++ b/src/ops/linear/gguf/ggml_bridge.cu
+@@ -1965,3 +1965,19 @@ void dequantize_rows(GgmlType type, const void* weight, std::int64_t row_bytes,
+ }
+ 
+ } // namespace ninfer::ops::gguf
++
++#include <cstdio>
++#include <cstdlib>
++#include <cuda_runtime.h>
++
++int ggml_cuda_get_device() {
++    int id = 0;
++    cudaGetDevice(&id);
++    return id;
++}
++
++[[noreturn]] void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg) {
++    fprintf(stderr, "CUDA error: %s\n  current device: %d, in function %s at %s:%d\n  %s\n",
++            msg, ggml_cuda_get_device(), func, file, line, stmt);
++    abort();
++}
+diff --git a/src/ops/linear/gguf/ggml_bridge_vec.cuh b/src/ops/linear/gguf/ggml_bridge_vec.cuh
+index a9854db37..ebb01e44f 100644
+--- a/src/ops/linear/gguf/ggml_bridge_vec.cuh
++++ b/src/ops/linear/gguf/ggml_bridge_vec.cuh
+@@ -2905,7 +2905,7 @@ void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
+         const std::size_t middles     = args.slots * kPlanes;
+         const auto& facts             = device_facts();
+         // Turing's 64 KiB do not hold the middles of Qwen3.8-Flash-Next's widest calls.
+-        if (middles + kStatic <= facts.shared_per_block_optin) {
++        if (facts.shared_per_block_optin > 49152 && middles + kStatic <= facts.shared_per_block_optin) {
+             const auto kernel = moe_decode_down_rows_kernel<type, T, W>;
+             ninfer::raise_dynamic_shared_memory(reinterpret_cast<const void*>(kernel), int(middles));
+             ninfer::pdl::launch_arch(facts.sm_count, kDownWarps * 32, middles, stream, kernel, args);
+diff --git a/src/ops/moe_experts/gguf_expert_cpu.cpp b/src/ops/moe_experts/gguf_expert_cpu.cpp
+index b7a941665..d9e7d811b 100644
+--- a/src/ops/moe_experts/gguf_expert_cpu.cpp
++++ b/src/ops/moe_experts/gguf_expert_cpu.cpp
+@@ -532,10 +532,20 @@ bool cpu_is_amd() noexcept {
+ #endif
+ }
+ 
++bool cpu_has_avx() noexcept {
++#if defined(NINFER_CPU_EXPERT_X86) && (defined(__GNUC__) || defined(__clang__))
++    static const bool ok = __builtin_cpu_supports("avx") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("sse4.2");
++    return ok;
++#else
++    return false;
++#endif
++}
++
+ GgufCpuBackend automatic_backend() noexcept {
+     if (cpu_has_avx_vnni()) { return GgufCpuBackend::AvxVnni; }
+     if (cpu_has_avx512_vnni()) { return GgufCpuBackend::Avx512Vnni; }
+     if (cpu_has_avx2()) { return GgufCpuBackend::Avx2; }
++    if (cpu_has_avx()) { return GgufCpuBackend::Avx; }
+     return GgufCpuBackend::Scalar;
+ }
+ 
+@@ -569,6 +579,7 @@ bool gguf_cpu_backend_available(GgufCpuBackend backend) noexcept {
+     switch (backend) {
+     case GgufCpuBackend::Automatic:
+     case GgufCpuBackend::Scalar: return true;
++    case GgufCpuBackend::Avx: return cpu_has_avx();
+     case GgufCpuBackend::Avx2: return cpu_has_avx2();
+     case GgufCpuBackend::AvxVnni: return cpu_has_avx_vnni();
+     case GgufCpuBackend::Avx512Vnni: return cpu_has_avx512_vnni();
+@@ -578,6 +589,7 @@ bool gguf_cpu_backend_available(GgufCpuBackend backend) noexcept {
+ 
+ const char* gguf_cpu_backend_name(GgufCpuBackend backend) noexcept {
+     switch (gguf_cpu_backend_selected(backend)) {
++    case GgufCpuBackend::Avx: return "avx";
+     case GgufCpuBackend::Avx2: return "avx2";
+     case GgufCpuBackend::AvxVnni: return "avx-vnni";
+     case GgufCpuBackend::Avx512Vnni: return "avx512-vnni";
+@@ -748,6 +760,7 @@ void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_b
+     }
+ #if defined(NINFER_CPU_EXPERT_X86)
+     switch (gguf_cpu_rows_backend(w.format, backend)) {
++    case GgufCpuBackend::Avx: return gguf_cpu_detail::rows_avx(w, x, row_begin, row_end, y, y_stride);
+     case GgufCpuBackend::Avx2: return gguf_cpu_detail::rows_avx2(w, x, row_begin, row_end, y, y_stride);
+ #    if defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT)
+     case GgufCpuBackend::AvxVnni:
+@@ -767,6 +780,9 @@ void gguf_cpu_swiglu_bf16(const float* gate, const float* up, std::size_t count,
+     if (gguf_cpu_backend_avx2(backend)) {
+         return gguf_cpu_detail::swiglu_avx2(gate, up, count, out);
+     }
++    if (gguf_cpu_backend_selected(backend) == GgufCpuBackend::Avx) {
++        return gguf_cpu_detail::swiglu_avx(gate, up, count, out);
++    }
+ #endif
+     gguf_cpu_detail::swiglu_scalar(gate, up, count, out);
+ }
+@@ -777,6 +793,9 @@ void gguf_cpu_geglu_bf16(const float* gate, const float* up, std::size_t count,
+     if (gguf_cpu_backend_avx2(backend)) {
+         return gguf_cpu_detail::geglu_avx2(gate, up, count, out);
+     }
++    if (gguf_cpu_backend_selected(backend) == GgufCpuBackend::Avx) {
++        return gguf_cpu_detail::geglu_avx(gate, up, count, out);
++    }
+ #endif
+     gguf_cpu_detail::geglu_scalar(gate, up, count, out);
+ }
+@@ -788,6 +807,9 @@ void gguf_cpu_clamped_swiglu_bf16(const float* gate, const float* up, std::size_
+     if (gguf_cpu_backend_avx2(backend)) {
+         return gguf_cpu_detail::clamped_swiglu_avx2(gate, up, count, scale, limit, out);
+     }
++    if (gguf_cpu_backend_selected(backend) == GgufCpuBackend::Avx) {
++        return gguf_cpu_detail::clamped_swiglu_avx(gate, up, count, scale, limit, out);
++    }
+ #endif
+     gguf_cpu_detail::clamped_swiglu_scalar(gate, up, count, scale, limit, out);
+ }
+diff --git a/src/ops/moe_experts/gguf_expert_cpu.h b/src/ops/moe_experts/gguf_expert_cpu.h
+index 218a95a22..4baf9e6dc 100644
+--- a/src/ops/moe_experts/gguf_expert_cpu.h
++++ b/src/ops/moe_experts/gguf_expert_cpu.h
+@@ -40,7 +40,7 @@ namespace ninfer::ops {
+ // AVX512-VNNI with AVX512VL on 256-bit vectors, and the middles of AVX2; the formats whose VNNI
+ // rows measured no faster run AVX2's rows (gguf_cpu_rows_backend). Automatic takes the first of
+ // AvxVnni, Avx512Vnni, Avx2 and Scalar that the CPU (and this build) has; all give the same bits.
+-enum class GgufCpuBackend { Automatic, Scalar, Avx2, AvxVnni, Avx512Vnni };
++enum class GgufCpuBackend { Automatic, Scalar, Avx, Avx2, AvxVnni, Avx512Vnni };
+ [[nodiscard]] bool gguf_cpu_backend_available(GgufCpuBackend backend) noexcept;
+ [[nodiscard]] const char* gguf_cpu_backend_name(GgufCpuBackend backend) noexcept;
+ [[nodiscard]] GgufCpuBackend gguf_cpu_backend_selected(GgufCpuBackend requested) noexcept;
+@@ -134,6 +134,10 @@ namespace gguf_cpu_detail {
+ using Rows = void (*)(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*,
+                       std::size_t);
+ void rows_scalar(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
++void rows_avx(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
++void swiglu_avx(const float*, const float*, std::size_t, std::uint16_t*);
++void geglu_avx(const float*, const float*, std::size_t, std::uint16_t*);
++void clamped_swiglu_avx(const float*, const float*, std::size_t, float, float, std::uint16_t*);
+ void swiglu_scalar(const float*, const float*, std::size_t, std::uint16_t*);
+ void geglu_scalar(const float*, const float*, std::size_t, std::uint16_t*);
+ void clamped_swiglu_scalar(const float*, const float*, std::size_t, float, float, std::uint16_t*);
+diff --git a/src/ops/moe_experts/gguf_expert_cpu_avx.cpp b/src/ops/moe_experts/gguf_expert_cpu_avx.cpp
+new file mode 100644
+index 000000000..fb21b39ba
+--- /dev/null
++++ b/src/ops/moe_experts/gguf_expert_cpu_avx.cpp
+@@ -0,0 +1,299 @@
++#include <cstdint>
++#include <cstring>
++#include <immintrin.h>
++
++// Ivy Bridge (AVX1 + F16C + SSE4.2) compatibility layer:
++// Maps 256-bit AVX2 integer & FMA intrinsics to dual 128-bit SSE4.1 hardware ops
++// while keeping native 256-bit AVX1 float & F16C instructions at full width.
++#if !defined(__AVX2__)
++
++#define _mm256_fmadd_ps(a, b, c) _mm256_add_ps(_mm256_mul_ps((a), (b)), (c))
++
++namespace {
++
++inline __m256i ivb_combine(__m128i lo, __m128i hi) {
++    return _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
++}
++
++inline __m128i ivb_lo(__m256i v) {
++    return _mm256_castsi256_si128(v);
++}
++
++inline __m128i ivb_hi(__m256i v) {
++    return _mm256_extractf128_si256(v, 1);
++}
++
++inline __m256i ivb_add_epi8(__m256i a, __m256i b) {
++    return ivb_combine(_mm_add_epi8(ivb_lo(a), ivb_lo(b)), _mm_add_epi8(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_sub_epi8(__m256i a, __m256i b) {
++    return ivb_combine(_mm_sub_epi8(ivb_lo(a), ivb_lo(b)), _mm_sub_epi8(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_add_epi32(__m256i a, __m256i b) {
++    return ivb_combine(_mm_add_epi32(ivb_lo(a), ivb_lo(b)), _mm_add_epi32(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_sub_epi32(__m256i a, __m256i b) {
++    return ivb_combine(_mm_sub_epi32(ivb_lo(a), ivb_lo(b)), _mm_sub_epi32(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_and_si256(__m256i a, __m256i b) {
++    return ivb_combine(_mm_and_si128(ivb_lo(a), ivb_lo(b)), _mm_and_si128(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_or_si256(__m256i a, __m256i b) {
++    return ivb_combine(_mm_or_si128(ivb_lo(a), ivb_lo(b)), _mm_or_si128(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_cmpeq_epi8(__m256i a, __m256i b) {
++    return ivb_combine(_mm_cmpeq_epi8(ivb_lo(a), ivb_lo(b)), _mm_cmpeq_epi8(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_cmpeq_epi64(__m256i a, __m256i b) {
++    return ivb_combine(_mm_cmpeq_epi64(ivb_lo(a), ivb_lo(b)), _mm_cmpeq_epi64(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_cmpgt_epi32(__m256i a, __m256i b) {
++    return ivb_combine(_mm_cmpgt_epi32(ivb_lo(a), ivb_lo(b)), _mm_cmpgt_epi32(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_min_epi32(__m256i a, __m256i b) {
++    return ivb_combine(_mm_min_epi32(ivb_lo(a), ivb_lo(b)), _mm_min_epi32(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_max_epi32(__m256i a, __m256i b) {
++    return ivb_combine(_mm_max_epi32(ivb_lo(a), ivb_lo(b)), _mm_max_epi32(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_madd_epi16(__m256i a, __m256i b) {
++    return ivb_combine(_mm_madd_epi16(ivb_lo(a), ivb_lo(b)), _mm_madd_epi16(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_maddubs_epi16(__m256i a, __m256i b) {
++    return ivb_combine(_mm_maddubs_epi16(ivb_lo(a), ivb_lo(b)), _mm_maddubs_epi16(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_shuffle_epi8(__m256i a, __m256i b) {
++    return ivb_combine(_mm_shuffle_epi8(ivb_lo(a), ivb_lo(b)), _mm_shuffle_epi8(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_sign_epi8(__m256i a, __m256i b) {
++    return ivb_combine(_mm_sign_epi8(ivb_lo(a), ivb_lo(b)), _mm_sign_epi8(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_hadd_epi32(__m256i a, __m256i b) {
++    return ivb_combine(_mm_hadd_epi32(ivb_lo(a), ivb_lo(b)), _mm_hadd_epi32(ivb_hi(a), ivb_hi(b)));
++}
++
++inline __m256i ivb_srl_epi16(__m256i a, __m128i count) {
++    return ivb_combine(_mm_srl_epi16(ivb_lo(a), count), _mm_srl_epi16(ivb_hi(a), count));
++}
++
++inline __m256i ivb_cvtepi16_epi32(__m128i a) {
++    return ivb_combine(_mm_cvtepi16_epi32(a), _mm_cvtepi16_epi32(_mm_srli_si128(a, 8)));
++}
++
++inline __m256i ivb_cvtepu16_epi32(__m128i a) {
++    return ivb_combine(_mm_cvtepu16_epi32(a), _mm_cvtepu16_epi32(_mm_srli_si128(a, 8)));
++}
++
++inline __m256i ivb_cvtepu8_epi32(__m128i a) {
++    return ivb_combine(_mm_cvtepu8_epi32(a), _mm_cvtepu8_epi32(_mm_srli_si128(a, 4)));
++}
++
++inline __m256i ivb_cvtepi32_epi64(__m128i a) {
++    return ivb_combine(_mm_cvtepi32_epi64(a), _mm_cvtepi32_epi64(_mm_srli_si128(a, 8)));
++}
++
++inline __m256i ivb_srlv_epi32(__m256i a, __m256i count) {
++    alignas(32) std::uint32_t va[8], vc[8];
++    _mm256_store_si256(reinterpret_cast<__m256i*>(va), a);
++    _mm256_store_si256(reinterpret_cast<__m256i*>(vc), count);
++    for (int i = 0; i < 8; ++i) {
++        va[i] = (vc[i] < 32U) ? (va[i] >> vc[i]) : 0U;
++    }
++    return _mm256_load_si256(reinterpret_cast<const __m256i*>(va));
++}
++
++inline __m256i ivb_permute2x128_si256(__m256i a, __m256i b, int imm) {
++    auto sel = [&](int ctrl) -> __m128i {
++        if (ctrl & 0x08) { return _mm_setzero_si128(); }
++        switch (ctrl & 0x03) {
++        case 0: return ivb_lo(a);
++        case 1: return ivb_hi(a);
++        case 2: return ivb_lo(b);
++        default: return ivb_hi(b);
++        }
++    };
++    return ivb_combine(sel(imm & 0x0F), sel((imm >> 4) & 0x0F));
++}
++
++inline __m256i ivb_permute4x64_epi64(__m256i a, int imm) {
++    alignas(32) std::uint64_t v[4], r[4];
++    _mm256_store_si256(reinterpret_cast<__m256i*>(v), a);
++    for (int i = 0; i < 4; ++i) {
++        r[i] = v[(imm >> (i * 2)) & 0x03];
++    }
++    return _mm256_load_si256(reinterpret_cast<const __m256i*>(r));
++}
++
++inline __m256i ivb_maskload_epi32(const int* mem_addr, __m256i mask) {
++    alignas(32) std::int32_t m[8], r[8] = {0};
++    _mm256_store_si256(reinterpret_cast<__m256i*>(m), mask);
++    for (int i = 0; i < 8; ++i) {
++        if (m[i] < 0) { r[i] = mem_addr[i]; }
++    }
++    return _mm256_load_si256(reinterpret_cast<const __m256i*>(r));
++}
++
++} // namespace
++
++#define _mm256_add_epi8(a, b) ivb_add_epi8((a), (b))
++#define _mm256_sub_epi8(a, b) ivb_sub_epi8((a), (b))
++#define _mm256_add_epi32(a, b) ivb_add_epi32((a), (b))
++#define _mm256_sub_epi32(a, b) ivb_sub_epi32((a), (b))
++#define _mm256_and_si256(a, b) ivb_and_si256((a), (b))
++#define _mm256_or_si256(a, b) ivb_or_si256((a), (b))
++#define _mm256_cmpeq_epi8(a, b) ivb_cmpeq_epi8((a), (b))
++#define _mm256_cmpeq_epi64(a, b) ivb_cmpeq_epi64((a), (b))
++#define _mm256_cmpgt_epi32(a, b) ivb_cmpgt_epi32((a), (b))
++#define _mm256_min_epi32(a, b) ivb_min_epi32((a), (b))
++#define _mm256_max_epi32(a, b) ivb_max_epi32((a), (b))
++#define _mm256_madd_epi16(a, b) ivb_madd_epi16((a), (b))
++#define _mm256_maddubs_epi16(a, b) ivb_maddubs_epi16((a), (b))
++#define _mm256_shuffle_epi8(a, b) ivb_shuffle_epi8((a), (b))
++#define _mm256_sign_epi8(a, b) ivb_sign_epi8((a), (b))
++#define _mm256_hadd_epi32(a, b) ivb_hadd_epi32((a), (b))
++#define _mm256_slli_epi16(a, imm) ivb_combine(_mm_slli_epi16(ivb_lo(a), (imm)), _mm_slli_epi16(ivb_hi(a), (imm)))
++#define _mm256_slli_epi32(a, imm) ivb_combine(_mm_slli_epi32(ivb_lo(a), (imm)), _mm_slli_epi32(ivb_hi(a), (imm)))
++#define _mm256_srli_epi32(a, imm) ivb_combine(_mm_srli_epi32(ivb_lo(a), (imm)), _mm_srli_epi32(ivb_hi(a), (imm)))
++#define _mm256_srl_epi16(a, count) ivb_srl_epi16((a), (count))
++#define _mm256_cvtepi16_epi32(a) ivb_cvtepi16_epi32((a))
++#define _mm256_cvtepu16_epi32(a) ivb_cvtepu16_epi32((a))
++#define _mm256_cvtepu8_epi32(a) ivb_cvtepu8_epi32((a))
++#define _mm256_cvtepi32_epi64(a) ivb_cvtepi32_epi64((a))
++inline __m128i ivb_srlv_epi32_128(__m128i a, __m128i count) {
++    alignas(16) std::uint32_t va[4], vc[4];
++    _mm_store_si128(reinterpret_cast<__m128i*>(va), a);
++    _mm_store_si128(reinterpret_cast<__m128i*>(vc), count);
++    for (int i = 0; i < 4; ++i) {
++        va[i] = (vc[i] < 32U) ? (va[i] >> vc[i]) : 0U;
++    }
++    return _mm_load_si128(reinterpret_cast<const __m128i*>(va));
++}
++#define _mm_srlv_epi32(a, count) ivb_srlv_epi32_128((a), (count))
++
++#define _mm256_srlv_epi32(a, count) ivb_srlv_epi32((a), (count))
++#define _mm256_permute2x128_si256(a, b, imm) ivb_permute2x128_si256((a), (b), (imm))
++#define _mm256_permute4x64_epi64(a, imm) ivb_permute4x64_epi64((a), (imm))
++#define _mm256_maskload_epi32(addr, mask) ivb_maskload_epi32((addr), (mask))
++
++#endif // !defined(__AVX2__)
++
++#include "ops/common/silu.h"
++#include "ops/moe_experts/gguf_expert_cpu_x86_rows.h"
++
++namespace ninfer::ops::gguf_cpu_detail {
++namespace {
++
++inline __m256 exp_ps_avx(__m256 v) {
++    const __m256 one = _mm256_set1_ps(1.0F);
++    const __m256 n   = _mm256_round_ps(_mm256_mul_ps(v, _mm256_set1_ps(1.44269504F)),
++                                       _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
++    __m256 r = _mm256_fmadd_ps(n, _mm256_set1_ps(-0.693145751953125F), v);
++    r        = _mm256_fmadd_ps(n, _mm256_set1_ps(-1.42860677e-6F), r);
++    __m256 p = _mm256_fmadd_ps(_mm256_set1_ps(1.9875691500e-4F), r, _mm256_set1_ps(1.3981999507e-3F));
++    p        = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3F));
++    p        = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2F));
++    p        = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1F));
++    p        = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1F));
++    p        = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), r);
++    p        = _mm256_add_ps(p, one);
++    const __m256i k = _mm256_cvttps_epi32(n);
++    const __m256i clamped =
++        _mm256_min_epi32(_mm256_max_epi32(k, _mm256_set1_epi32(-126)), _mm256_set1_epi32(127));
++    const __m256 power = _mm256_castsi256_ps(
++        _mm256_slli_epi32(_mm256_add_epi32(clamped, _mm256_set1_epi32(127)), 23));
++    const __m256 beyond = _mm256_castsi256_ps(_mm256_cmpgt_epi32(k, _mm256_set1_epi32(127)));
++    __m256 e = _mm256_mul_ps(_mm256_mul_ps(p, power), _mm256_blendv_ps(one, _mm256_set1_ps(2.0F), beyond));
++    e = _mm256_blendv_ps(e, _mm256_setzero_ps(),
++                         _mm256_cmp_ps(v, _mm256_set1_ps(-87.3365479F), _CMP_LT_OQ));
++    e = _mm256_blendv_ps(e, _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000)),
++                         _mm256_cmp_ps(v, _mm256_set1_ps(88.7228394F), _CMP_GE_OQ));
++    return _mm256_blendv_ps(e, v, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
++}
++
++inline __m256 negated_avx(__m256 x) {
++    return _mm256_xor_ps(x, _mm256_set1_ps(-0.0F));
++}
++
++} // namespace
++
++void rows_avx(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
++              float* y, std::size_t y_stride) {
++    rows_x86(w, x, row_begin, row_end, y, y_stride);
++}
++
++void swiglu_avx(const float* gate, const float* up, std::size_t count, std::uint16_t* out) {
++    const __m256 one = _mm256_set1_ps(1.0F);
++    std::size_t i    = 0;
++    alignas(32) float products[8];
++    for (; i + 8 <= count; i += 8) {
++        const __m256 x    = _mm256_loadu_ps(gate + i);
++        const __m256 silu = _mm256_div_ps(x, _mm256_add_ps(one, exp_ps_avx(negated_avx(x))));
++_mm256_store_ps(products, _mm256_mul_ps(silu, _mm256_loadu_ps(up + i)));
++for (int j = 0; j < 8; ++j) {
++out[i + j] = float_to_bf16(products[j]);
++}
++}
++for (; i < count; ++i) {
++out[i] = float_to_bf16(ops::portable_silu(gate[i]) * up[i]);
++}
++}
++void geglu_avx(const float* gate, const float* up, std::size_t count, std::uint16_t* out) {
++const __m256 one = _mm256_set1_ps(1.0F);
++std::size_t i    = 0;
++alignas(32) float products[8];
++for (; i + 8 <= count; i += 8) {
++const __m256 x     = _mm256_loadu_ps(gate + i);
++const __m256 cube  = _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.044715F), x), x), x);
++const __m256 twice = _mm256_mul_ps(_mm256_set1_ps(1.5957691216057308F), _mm256_add_ps(x, cube));
++const __m256 gelu  = _mm256_div_ps(x, _mm256_add_ps(one, exp_ps_avx(negated_avx(twice))));
++_mm256_store_ps(products, _mm256_mul_ps(gelu, _mm256_loadu_ps(up + i)));
++for (int j = 0; j < 8; ++j) {
++out[i + j] = float_to_bf16(products[j]);
++}
++}
++for (; i < count; ++i) {
++out[i] = float_to_bf16(ops::gelu_tanh(gate[i]) * up[i]);
++}
++}
++void clamped_swiglu_avx(const float* gate, const float* up, std::size_t count, float scale,
++float limit, std::uint16_t* out) {
++const __m256 one  = _mm256_set1_ps(1.0F);
++const __m256 s    = _mm256_set1_ps(scale);
++const __m256 high = _mm256_set1_ps(limit);
++const __m256 low  = _mm256_set1_ps(-limit);
++const auto bf16r  = [](__m256 v) {
++const __m256i bits = _mm256_castps_si256(v);
++const __m256i odd  = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
++const __m256i up16 = _mm256_add_epi32(_mm256_add_epi32(bits, _mm256_set1_epi32(0x7FFF)), odd);
++return _mm256_castsi256_ps(
++_mm256_and_si256(up16, _mm256_set1_epi32((int)0xFFFF0000U)));
++};
++std::size_t i = 0;
++alignas(32) float products[8];
++for (; i + 8 <= count; i += 8) {
++const __m256 g    = _mm256_min_ps(bf16r(_mm256_mul_ps(_mm256_loadu_ps(gate + i), s)), high);
++const __m256 u    = _mm256_min_ps(_mm256_max_ps(bf16r(_mm256_mul_ps(_mm256_loadu_ps(up + i), s)), low), high);
++const __m256 silu = _mm256_div_ps(g, _mm256_add_ps(one, exp_ps_avx(negated_avx(g))));
++_mm256_store_ps(products, _mm256_mul_ps(silu, u));
++for (int j = 0; j < 8; ++j) {
++out[i + j] = float_to_bf16(products[j]);
++}
++}
++clamped_swiglu_scalar(gate + i, up + i, count - i, scale, limit, out + i);
++}
++} // namespace ninfer::ops::gguf_cpu_detail
